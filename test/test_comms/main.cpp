@@ -6,10 +6,12 @@ void runAllTests(void)
   extern void testLegacyComms(void);
   extern void testComms(void);
   extern void testSecondaryCan(void);
+  extern void testCommsModbus(void);
 
   testLegacyComms();
   testComms();
   testSecondaryCan();
+  testCommsModbus();
 }
 
 TEST_HARNESS(runAllTests)
