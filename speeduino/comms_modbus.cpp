@@ -183,16 +183,12 @@ static inline uint8_t modbusBuildException(const uint8_t *request, uint8_t code,
 TESTABLE_INLINE_STATIC uint8_t modbusBuildReply(const uint8_t *request, uint8_t slaveAddress, uint8_t *reply)
 {
   uint8_t length = 0U;
-  uint16_t start;
-  uint16_t quantity;
-  uint16_t value;
-  bool isValid = true;
 
   if((slaveAddress != 0U) && (slaveAddress <= MODBUS_MAX_SLAVE_ADDRESS) && (request[0] == slaveAddress)
     && (modbusCrc16(request, MODBUS_REQUEST_SIZE - 2U) == word(request[7], request[6])))
   {
-    start = word(request[2], request[3]);
-    quantity = word(request[4], request[5]);
+    uint16_t start = word(request[2], request[3]);
+    uint16_t quantity = word(request[4], request[5]);
 
     if((request[1] != MODBUS_FUNCTION_READ_HOLDING) && (request[1] != MODBUS_FUNCTION_READ_INPUT))
     {
@@ -204,6 +200,9 @@ TESTABLE_INLINE_STATIC uint8_t modbusBuildReply(const uint8_t *request, uint8_t 
     }
     else
     {
+      uint16_t value = 0U;
+      bool isValid = true;
+
       reply[0] = request[0];
       reply[1] = request[1];
       reply[2] = (uint8_t)(quantity * 2U);
