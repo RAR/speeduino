@@ -10,6 +10,173 @@ extern uint32_t modbusBaudFromCode(uint8_t code);
 extern uint8_t modbusFormatFromCode(uint8_t code);
 extern uint32_t modbusFrameGap(uint32_t baud, uint8_t parityCode);
 
+extern bool modbusReadRegister(uint16_t address, uint16_t &value);
+extern uint8_t modbusBuildReply(const uint8_t *request, uint8_t slaveAddress, uint8_t *reply);
+
+static constexpr uint8_t TEST_ADDRESS = 2U;
+static constexpr uint16_t RAW_REGISTERS = (LOG_ENTRY_SIZE + 1U) / 2U;
+
+// Fill an 8 byte read request, with a valid CRC
+static void makeRequest(uint8_t *request, uint8_t address, uint8_t function, uint16_t start, uint16_t quantity)
+{
+  request[0] = address;
+  request[1] = function;
+  request[2] = highByte(start);
+  request[3] = lowByte(start);
+  request[4] = highByte(quantity);
+  request[5] = lowByte(quantity);
+  const uint16_t crc = modbusCrc16(request, 6U);
+  request[6] = lowByte(crc);
+  request[7] = highByte(crc);
+}
+
+static void assertCrcValid(const uint8_t *frame, uint8_t length)
+{
+  const uint16_t crc = modbusCrc16(frame, length - 2U);
+  TEST_ASSERT_EQUAL_HEX8(lowByte(crc), frame[length - 2U]);
+  TEST_ASSERT_EQUAL_HEX8(highByte(crc), frame[length - 1U]);
+}
+
+static void assertException(uint8_t function, uint16_t start, uint16_t quantity, uint8_t code)
+{
+  uint8_t request[8];
+  uint8_t reply[MODBUS_MAX_REPLY_SIZE] = { 0 };
+  makeRequest(request, TEST_ADDRESS, function, start, quantity);
+  TEST_ASSERT_EQUAL_UINT8(5U, modbusBuildReply(request, TEST_ADDRESS, reply));
+  TEST_ASSERT_EQUAL_HEX8(TEST_ADDRESS, reply[0]);
+  TEST_ASSERT_EQUAL_HEX8(function | 0x80U, reply[1]);
+  TEST_ASSERT_EQUAL_HEX8(code, reply[2]);
+  assertCrcValid(reply, 5U);
+}
+
+static void test_read_register_readable_block(void)
+{
+  uint16_t value = 0U;
+  currentStatus.RPM = 1800U;
+  currentStatus.coolant = -5;
+  currentStatus.battery10 = 138U;
+  TEST_ASSERT_TRUE(modbusReadRegister(13U, value));
+  TEST_ASSERT_EQUAL_UINT16(1800U, value);
+  TEST_ASSERT_TRUE(modbusReadRegister(6U, value));
+  TEST_ASSERT_EQUAL_HEX16(0xFFFB, value); // -5 as two's complement
+  TEST_ASSERT_TRUE(modbusReadRegister(8U, value));
+  TEST_ASSERT_EQUAL_UINT16(138U, value);
+  TEST_ASSERT_TRUE(modbusReadRegister(MODBUS_READABLE_REGISTERS - 1U, value));
+  TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_READABLE_REGISTERS, value));
+  TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_RAW_BLOCK_START - 1U, value));
+}
+
+static void test_read_register_raw_block(void)
+{
+  uint16_t value = 0U;
+  currentStatus.MAP = 0x0164; // Bytes 4 and 5 of the live data block, low byte first
+  TEST_ASSERT_TRUE(modbusReadRegister(MODBUS_RAW_BLOCK_START + 2U, value));
+  TEST_ASSERT_EQUAL_HEX16(0x6401, value); // Byte 4 in the high byte, byte 5 in the low byte
+  for(uint16_t k = 0U; k < RAW_REGISTERS; k++)
+  {
+    uint16_t expected = (uint16_t)getTSLogEntry(2U * k) << 8U;
+    if(((2U * k) + 1U) < LOG_ENTRY_SIZE) { expected |= getTSLogEntry((2U * k) + 1U); }
+    // Free RAM (bytes 27-28) and the loop counter can change between reads on some platforms
+    if((k == 12U) || (k == 13U) || (k == 14U)) { continue; }
+    TEST_ASSERT_TRUE(modbusReadRegister(MODBUS_RAW_BLOCK_START + k, value));
+    TEST_ASSERT_EQUAL_HEX16_MESSAGE(expected, value, "raw register");
+  }
+  TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_RAW_BLOCK_START + RAW_REGISTERS, value));
+  TEST_ASSERT_FALSE(modbusReadRegister(0xFFFFU, value));
+}
+
+static void test_reply_read_holding(void)
+{
+  uint8_t request[8];
+  uint8_t reply[MODBUS_MAX_REPLY_SIZE] = { 0 };
+  currentStatus.RPM = 1800U;
+  currentStatus.AEamount = 0U;
+  makeRequest(request, TEST_ADDRESS, 3U, 13U, 2U);
+  TEST_ASSERT_EQUAL_UINT8(9U, modbusBuildReply(request, TEST_ADDRESS, reply));
+  TEST_ASSERT_EQUAL_HEX8(TEST_ADDRESS, reply[0]);
+  TEST_ASSERT_EQUAL_HEX8(3U, reply[1]);
+  TEST_ASSERT_EQUAL_UINT8(4U, reply[2]);     // Byte count
+  TEST_ASSERT_EQUAL_HEX8(0x07, reply[3]);    // 1800 = 0x0708, high byte first
+  TEST_ASSERT_EQUAL_HEX8(0x08, reply[4]);
+  TEST_ASSERT_EQUAL_HEX8(0x00, reply[5]);
+  TEST_ASSERT_EQUAL_HEX8(0x00, reply[6]);
+  assertCrcValid(reply, 9U);
+}
+
+static void test_reply_read_input_matches_holding(void)
+{
+  uint8_t request[8];
+  uint8_t holding[MODBUS_MAX_REPLY_SIZE] = { 0 };
+  uint8_t input[MODBUS_MAX_REPLY_SIZE] = { 0 };
+  currentStatus.RPM = 1234U;
+  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  TEST_ASSERT_EQUAL_UINT8(7U, modbusBuildReply(request, TEST_ADDRESS, holding));
+  makeRequest(request, TEST_ADDRESS, 4U, 13U, 1U);
+  TEST_ASSERT_EQUAL_UINT8(7U, modbusBuildReply(request, TEST_ADDRESS, input));
+  TEST_ASSERT_EQUAL_HEX8(4U, input[1]);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(&holding[2], &input[2], 3U); // Byte count and the register
+  assertCrcValid(input, 7U);
+}
+
+static void test_reply_maximum_length(void)
+{
+  uint8_t request[8];
+  uint8_t reply[MODBUS_MAX_REPLY_SIZE] = { 0 };
+  makeRequest(request, TEST_ADDRESS, 3U, MODBUS_RAW_BLOCK_START, MODBUS_MAX_REGISTERS);
+  TEST_ASSERT_EQUAL_UINT8(MODBUS_MAX_REPLY_SIZE, modbusBuildReply(request, TEST_ADDRESS, reply));
+  TEST_ASSERT_EQUAL_UINT8(58U, reply[2]);
+  assertCrcValid(reply, MODBUS_MAX_REPLY_SIZE);
+}
+
+static void test_reply_block_boundaries(void)
+{
+  uint8_t request[8];
+  uint8_t reply[MODBUS_MAX_REPLY_SIZE] = { 0 };
+  // The last register of each block reads
+  makeRequest(request, TEST_ADDRESS, 3U, MODBUS_READABLE_REGISTERS - 1U, 1U);
+  TEST_ASSERT_EQUAL_UINT8(7U, modbusBuildReply(request, TEST_ADDRESS, reply));
+  makeRequest(request, TEST_ADDRESS, 3U, MODBUS_RAW_BLOCK_START + RAW_REGISTERS - 1U, 1U);
+  TEST_ASSERT_EQUAL_UINT8(7U, modbusBuildReply(request, TEST_ADDRESS, reply));
+  // A range that runs off the end of a block does not
+  assertException(3U, MODBUS_READABLE_REGISTERS - 1U, 2U, 2U);
+  assertException(3U, MODBUS_RAW_BLOCK_START + RAW_REGISTERS - 1U, 2U, 2U);
+  assertException(3U, MODBUS_READABLE_REGISTERS, 1U, 2U);
+  assertException(4U, MODBUS_RAW_BLOCK_START - 1U, 1U, 2U);
+  assertException(3U, 0xFFFFU, 2U, 2U); // start + quantity wraps past 65535
+}
+
+static void test_reply_exceptions(void)
+{
+  assertException(6U, 0U, 1U, 1U);     // Write single register: illegal function
+  assertException(1U, 0U, 1U, 1U);     // Read coils: illegal function
+  assertException(16U, 0U, 1U, 1U);    // Write multiple registers: illegal function
+  assertException(3U, 0U, 0U, 3U);     // Quantity 0: illegal data value
+  assertException(3U, 0U, MODBUS_MAX_REGISTERS + 1U, 3U);
+  assertException(3U, 5000U, 0U, 3U);  // The quantity is checked before the address
+  assertException(6U, 5000U, 0U, 1U);  // The function is checked first
+}
+
+static void test_no_reply(void)
+{
+  uint8_t request[8];
+  uint8_t reply[MODBUS_MAX_REPLY_SIZE] = { 0 };
+  // Another slave's address
+  makeRequest(request, 1U, 3U, 13U, 1U);
+  TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, TEST_ADDRESS, reply));
+  // Broadcast
+  makeRequest(request, 0U, 3U, 13U, 1U);
+  TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, TEST_ADDRESS, reply));
+  // No address set in the tune, even for a request to address 0
+  TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, 0U, reply));
+  // An address above the Modbus range in the tune
+  makeRequest(request, 248U, 3U, 13U, 1U);
+  TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, 248U, reply));
+  // A bad CRC
+  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  request[7] ^= 0x01U;
+  TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, TEST_ADDRESS, reply));
+}
+
 static void test_crc16_known_vectors(void)
 {
   // Two widely published Modbus RTU requests. The CRC is sent low byte first.
@@ -72,5 +239,13 @@ void testCommsModbus(void)
     RUN_TEST_P(test_format_from_code);
     RUN_TEST_P(test_frame_gap);
     RUN_TEST_P(test_settings_from_tune);
+    RUN_TEST_P(test_read_register_readable_block);
+    RUN_TEST_P(test_read_register_raw_block);
+    RUN_TEST_P(test_reply_read_holding);
+    RUN_TEST_P(test_reply_read_input_matches_holding);
+    RUN_TEST_P(test_reply_maximum_length);
+    RUN_TEST_P(test_reply_block_boundaries);
+    RUN_TEST_P(test_reply_exceptions);
+    RUN_TEST_P(test_no_reply);
   }
 }

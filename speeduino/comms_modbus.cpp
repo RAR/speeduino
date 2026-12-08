@@ -6,13 +6,29 @@
 #include "comms_secondary.h"
 #include "logger.h"
 #include "unit_testing.h"
+#if defined(SD_LOGGING)
+#include "SD_logger.h"
+static_assert(MODBUS_READABLE_REGISTERS == SD_LOG_NUM_FIELDS, "The readable Modbus block must cover every readable log field");
+#endif
 
 static constexpr uint32_t MODBUS_MIN_FRAME_GAP_US = 1750UL; /**< The frame gap used at higher baud rates, from the Modbus serial line specification */
+static constexpr uint8_t  MODBUS_FUNCTION_READ_HOLDING   = 3U;
+static constexpr uint8_t  MODBUS_FUNCTION_READ_INPUT     = 4U;
+static constexpr uint8_t  MODBUS_EXCEPTION_FLAG          = 0x80U; /**< Added to the function code in an exception reply */
+static constexpr uint8_t  MODBUS_ILLEGAL_FUNCTION        = 1U;
+static constexpr uint8_t  MODBUS_ILLEGAL_DATA_ADDRESS    = 2U;
+static constexpr uint8_t  MODBUS_ILLEGAL_DATA_VALUE      = 3U;
+static constexpr uint8_t  MODBUS_MAX_SLAVE_ADDRESS       = 247U;
+static constexpr uint16_t MODBUS_RAW_REGISTERS           = ((uint16_t)LOG_ENTRY_SIZE + 1U) / 2U; /**< Registers needed to hold the live data block */
 
 TESTABLE_INLINE_STATIC uint16_t modbusCrc16(const uint8_t *data, uint8_t length);
 TESTABLE_INLINE_STATIC uint32_t modbusBaudFromCode(uint8_t code);
 TESTABLE_INLINE_STATIC uint8_t modbusFormatFromCode(uint8_t code);
 TESTABLE_INLINE_STATIC uint32_t modbusFrameGap(uint32_t baud, uint8_t parityCode);
+TESTABLE_INLINE_STATIC bool modbusReadRegister(uint16_t address, uint16_t &value);
+TESTABLE_INLINE_STATIC uint8_t modbusBuildReply(const uint8_t *request, uint8_t slaveAddress, uint8_t *reply);
+static inline uint8_t modbusAppendCrc(uint8_t *frame, uint8_t length);
+static inline uint8_t modbusBuildException(const uint8_t *request, uint8_t code, uint8_t *reply);
 
 /**
  * @brief The Modbus CRC-16 (polynomial 0xA001 reflected, initial value 0xFFFF)
@@ -94,4 +110,113 @@ uint32_t modbusBaudRate(void)
 uint8_t modbusSerialFormat(void)
 {
   return modbusFormatFromCode(configPage9.modbusParity);
+}
+
+/**
+ * @brief Read 1 register of the map
+ * @param address The register address, zero based as sent on the line
+ * @param value Receives the register's value
+ * @return false if there is no register at that address
+ */
+TESTABLE_INLINE_STATIC bool modbusReadRegister(uint16_t address, uint16_t &value)
+{
+  bool isValid = false;
+  uint16_t firstByte;
+
+  if(address < MODBUS_READABLE_REGISTERS)
+  {
+    value = (uint16_t)getReadableLogEntry(address);
+    isValid = true;
+  }
+  else if((address >= MODBUS_RAW_BLOCK_START) && ((address - MODBUS_RAW_BLOCK_START) < MODBUS_RAW_REGISTERS))
+  {
+    firstByte = (address - MODBUS_RAW_BLOCK_START) * 2U;
+    value = (uint16_t)((uint16_t)getTSLogEntry(firstByte) << 8U);
+    if((firstByte + 1U) < LOG_ENTRY_SIZE) { value |= (uint16_t)getTSLogEntry(firstByte + 1U); }
+    isValid = true;
+  }
+  else
+  {
+    //No register at this address
+  }
+
+  return isValid;
+}
+
+/** @brief Append the CRC to a frame, low byte first. @return The new length */
+static inline uint8_t modbusAppendCrc(uint8_t *frame, uint8_t length)
+{
+  uint16_t crc = modbusCrc16(frame, length);
+
+  frame[length] = lowByte(crc);
+  frame[length + 1U] = highByte(crc);
+
+  return length + 2U;
+}
+
+/** @brief Build an exception reply: address, function + 0x80, code, CRC. @return The reply length */
+static inline uint8_t modbusBuildException(const uint8_t *request, uint8_t code, uint8_t *reply)
+{
+  reply[0] = request[0];
+  reply[1] = request[1] | MODBUS_EXCEPTION_FLAG;
+  reply[2] = code;
+
+  return modbusAppendCrc(reply, 3U);
+}
+
+/**
+ * @brief Work out the reply to a request
+ *
+ * This has no side effects: it does not touch the serial port.
+ * @param request The 8 bytes of the request: address, function, start (high, low), quantity (high, low), CRC (low, high)
+ * @param slaveAddress This device's address from the tune
+ * @param reply Receives the reply. Must have room for MODBUS_MAX_REPLY_SIZE bytes
+ * @return The length of the reply. 0 if nothing is to be sent: the request is for another
+ * device, is a broadcast, has a bad CRC, or no valid address is set in the tune
+ */
+TESTABLE_INLINE_STATIC uint8_t modbusBuildReply(const uint8_t *request, uint8_t slaveAddress, uint8_t *reply)
+{
+  uint8_t length = 0U;
+  uint16_t start;
+  uint16_t quantity;
+  uint16_t value;
+  bool isValid = true;
+
+  if((slaveAddress != 0U) && (slaveAddress <= MODBUS_MAX_SLAVE_ADDRESS) && (request[0] == slaveAddress)
+    && (modbusCrc16(request, MODBUS_REQUEST_SIZE - 2U) == word(request[7], request[6])))
+  {
+    start = word(request[2], request[3]);
+    quantity = word(request[4], request[5]);
+
+    if((request[1] != MODBUS_FUNCTION_READ_HOLDING) && (request[1] != MODBUS_FUNCTION_READ_INPUT))
+    {
+      length = modbusBuildException(request, MODBUS_ILLEGAL_FUNCTION, reply);
+    }
+    else if((quantity == 0U) || (quantity > MODBUS_MAX_REGISTERS))
+    {
+      length = modbusBuildException(request, MODBUS_ILLEGAL_DATA_VALUE, reply);
+    }
+    else
+    {
+      reply[0] = request[0];
+      reply[1] = request[1];
+      reply[2] = (uint8_t)(quantity * 2U);
+      length = 3U;
+      for(uint16_t x = 0U; x < quantity; x++)
+      {
+        //A start address near 65535 must not wrap round to register 0
+        if(((uint16_t)(start + x) < start) || (modbusReadRegister(start + x, value) == false)) { isValid = false; }
+        else
+        {
+          reply[length] = highByte(value);
+          reply[length + 1U] = lowByte(value);
+          length += 2U;
+        }
+      }
+      if(isValid == true) { length = modbusAppendCrc(reply, length); }
+      else { length = modbusBuildException(request, MODBUS_ILLEGAL_DATA_ADDRESS, reply); }
+    }
+  }
+
+  return length;
 }
