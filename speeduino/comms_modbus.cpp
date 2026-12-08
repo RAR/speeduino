@@ -29,6 +29,12 @@ TESTABLE_INLINE_STATIC bool modbusReadRegister(uint16_t address, uint16_t &value
 TESTABLE_INLINE_STATIC uint8_t modbusBuildReply(const uint8_t *request, uint8_t slaveAddress, uint8_t *reply);
 static inline uint8_t modbusAppendCrc(uint8_t *frame, uint8_t length);
 static inline uint8_t modbusBuildException(const uint8_t *request, uint8_t code, uint8_t *reply);
+TESTABLE_INLINE_STATIC void modbusService(Stream &port, uint32_t now, uint32_t frameGap, uint8_t slaveAddress);
+
+static uint8_t  modbusWindow[MODBUS_REQUEST_SIZE]; /**< The last 8 bytes heard */
+static uint8_t  modbusByteCount = 0U;              /**< Bytes heard since the last frame gap. Stops counting at 255 */
+static uint32_t modbusLastByteTime = 0UL;          /**< micros() when bytes were last read */
+static uint32_t modbusFrameGapMicros = MODBUS_MIN_FRAME_GAP_US; /**< The silence that ends a frame */
 
 /**
  * @brief The Modbus CRC-16 (polynomial 0xA001 reflected, initial value 0xFFFF)
@@ -219,4 +225,59 @@ TESTABLE_INLINE_STATIC uint8_t modbusBuildReply(const uint8_t *request, uint8_t 
   }
 
   return length;
+}
+
+/**
+ * @brief Read what has arrived and, once the line has been quiet for a frame gap, answer a request
+ *
+ * Only the last 8 bytes heard are kept. Every supported request is 8 bytes long, so if
+ * a slow main loop misses the gap between another device's reply and the next request,
+ * the request is still the last 8 bytes and is still answered.
+ * @param port The serial port
+ * @param now The current time in microseconds
+ * @param frameGap The silence, in microseconds, that ends a frame
+ * @param slaveAddress This device's address from the tune
+ */
+TESTABLE_INLINE_STATIC void modbusService(Stream &port, uint32_t now, uint32_t frameGap, uint8_t slaveAddress)
+{
+  bool isReceiving = false;
+  uint8_t reply[MODBUS_MAX_REPLY_SIZE];
+  uint8_t length;
+
+  while(port.available() > 0)
+  {
+    for(uint8_t x = 0U; x < (MODBUS_REQUEST_SIZE - 1U); x++) { modbusWindow[x] = modbusWindow[x + 1U]; }
+    modbusWindow[MODBUS_REQUEST_SIZE - 1U] = (uint8_t)port.read();
+    if(modbusByteCount < UINT8_MAX) { modbusByteCount++; }
+    isReceiving = true;
+  }
+
+  if(isReceiving == true)
+  {
+    modbusLastByteTime = now;
+  }
+  else if((modbusByteCount > 0U) && ((now - modbusLastByteTime) >= frameGap))
+  {
+    if(modbusByteCount >= MODBUS_REQUEST_SIZE)
+    {
+      length = modbusBuildReply(modbusWindow, slaveAddress, reply);
+      if(length > 0U) { (void)port.write(reply, length); }
+    }
+    modbusByteCount = 0U;
+  }
+  else
+  {
+    //Nothing has arrived, or the frame has not ended yet
+  }
+}
+
+void modbusInit(void)
+{
+  modbusByteCount = 0U;
+  modbusFrameGapMicros = modbusFrameGap(modbusBaudRate(), configPage9.modbusParity);
+}
+
+void modbusPoll(void)
+{
+  modbusService(secondarySerial, micros(), modbusFrameGapMicros, configPage9.modbusAddress);
 }

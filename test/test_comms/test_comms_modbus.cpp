@@ -230,6 +230,166 @@ static void test_settings_from_tune(void)
   TEST_ASSERT_EQUAL_UINT8(SERIAL_8N1, modbusSerialFormat());
 }
 
+extern void modbusService(Stream &port, uint32_t now, uint32_t frameGap, uint8_t slaveAddress);
+
+static constexpr uint32_t TEST_GAP = 3645UL;
+using modbus_stream_t = LegacyTestStream<128>;
+
+// Make more bytes available to read from the stream
+static void feed(modbus_stream_t &port, const uint8_t *data, uint8_t length)
+{
+  for(uint8_t x = 0U; x < length; x++) { port.inputBytes[port.inputLength++] = data[x]; }
+}
+
+static void test_service_replies_after_gap(void)
+{
+  modbus_stream_t port;
+  uint8_t request[8];
+  currentStatus.RPM = 1800U;
+  modbusInit();
+  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  feed(port, request, 8U);
+  modbusService(port, 1000UL, TEST_GAP, TEST_ADDRESS);                 // Reads the bytes
+  TEST_ASSERT_EQUAL_UINT16(0U, port.index);
+  modbusService(port, 1000UL + TEST_GAP - 1UL, TEST_GAP, TEST_ADDRESS); // Not quiet for long enough
+  TEST_ASSERT_EQUAL_UINT16(0U, port.index);
+  modbusService(port, 1000UL + TEST_GAP, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(7U, port.index);
+  TEST_ASSERT_EQUAL_HEX8(TEST_ADDRESS, port.bytes[0]);
+  TEST_ASSERT_EQUAL_HEX8(0x07, port.bytes[3]);
+  TEST_ASSERT_EQUAL_HEX8(0x08, port.bytes[4]);
+  assertCrcValid(port.bytes.data(), 7U);
+  // Nothing more is sent while the line stays quiet
+  modbusService(port, 1000UL + (TEST_GAP * 3UL), TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(7U, port.index);
+}
+
+static void test_service_request_in_pieces(void)
+{
+  modbus_stream_t port;
+  uint8_t request[8];
+  uint32_t now = 500UL;
+  modbusInit();
+  makeRequest(request, TEST_ADDRESS, 4U, 13U, 1U);
+  for(uint8_t x = 0U; x < 8U; x++)
+  {
+    feed(port, &request[x], 1U);
+    modbusService(port, now, TEST_GAP, TEST_ADDRESS);
+    now += 1042UL; // 1 character at 9600 baud
+    modbusService(port, now, TEST_GAP, TEST_ADDRESS); // An empty pass between bytes, inside the gap
+    TEST_ASSERT_EQUAL_UINT16(0U, port.index);
+  }
+  modbusService(port, now + TEST_GAP, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(7U, port.index);
+}
+
+static void test_service_merged_frames(void)
+{
+  // Another slave's 23 byte reply runs straight into a request for this slave
+  modbus_stream_t port;
+  uint8_t other[23];
+  uint8_t request[8];
+  modbusInit();
+  for(uint8_t x = 0U; x < sizeof(other); x++) { other[x] = (uint8_t)(x * 7U); }
+  other[0] = 1U;
+  makeRequest(request, TEST_ADDRESS, 3U, 0U, 2U);
+  feed(port, other, sizeof(other));
+  feed(port, request, 8U);
+  modbusService(port, 0UL, TEST_GAP, TEST_ADDRESS);
+  modbusService(port, TEST_GAP, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(9U, port.index);
+  assertCrcValid(port.bytes.data(), 9U);
+}
+
+static void test_service_two_requests(void)
+{
+  modbus_stream_t port;
+  uint8_t request[8];
+  modbusInit();
+  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  feed(port, request, 8U);
+  modbusService(port, 0UL, TEST_GAP, TEST_ADDRESS);
+  modbusService(port, 5000UL, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(7U, port.index);
+  feed(port, request, 8U);
+  modbusService(port, 20000UL, TEST_GAP, TEST_ADDRESS);
+  modbusService(port, 25000UL, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(14U, port.index);
+}
+
+static void test_service_ignores(void)
+{
+  modbus_stream_t port;
+  uint8_t request[8];
+  modbusInit();
+  // 7 bytes: too short, even though a later full request must still work
+  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  feed(port, request, 7U);
+  modbusService(port, 0UL, TEST_GAP, TEST_ADDRESS);
+  modbusService(port, 5000UL, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(0U, port.index);
+  // A request for another slave
+  makeRequest(request, 1U, 3U, 7U, 59U);
+  feed(port, request, 8U);
+  modbusService(port, 10000UL, TEST_GAP, TEST_ADDRESS);
+  modbusService(port, 15000UL, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(0U, port.index);
+  // The short frame's bytes must not be joined to the next frame
+  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  feed(port, &request[7], 1U);
+  modbusService(port, 20000UL, TEST_GAP, TEST_ADDRESS);
+  modbusService(port, 25000UL, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(0U, port.index);
+  // No address in the tune
+  feed(port, request, 8U);
+  modbusService(port, 30000UL, TEST_GAP, 0U);
+  modbusService(port, 35000UL, TEST_GAP, 0U);
+  TEST_ASSERT_EQUAL_UINT16(0U, port.index);
+  // And a good request still works afterwards
+  feed(port, request, 8U);
+  modbusService(port, 40000UL, TEST_GAP, TEST_ADDRESS);
+  modbusService(port, 45000UL, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(7U, port.index);
+}
+
+static void test_service_clock_wraps(void)
+{
+  modbus_stream_t port;
+  uint8_t request[8];
+  modbusInit();
+  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  feed(port, request, 8U);
+  modbusService(port, 0xFFFFFF00UL, TEST_GAP, TEST_ADDRESS);
+  modbusService(port, 0xFFFFFF00UL + 1000UL, TEST_GAP, TEST_ADDRESS); // Wrapped, but only 1000us later
+  TEST_ASSERT_EQUAL_UINT16(0U, port.index);
+  modbusService(port, 0xFFFFFF00UL + TEST_GAP, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(7U, port.index);
+}
+
+static void test_service_long_traffic(void)
+{
+  // More than 255 bytes with no gap must not wrap the byte counter and hide a request
+  modbus_stream_t port;
+  uint8_t noise[100];
+  uint8_t request[8];
+  modbusInit();
+  for(uint8_t x = 0U; x < sizeof(noise); x++) { noise[x] = 0x55U; }
+  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  for(uint8_t pass = 0U; pass < 3U; pass++)
+  {
+    port.inputIndex = 0U;
+    port.inputLength = 0U;
+    feed(port, noise, sizeof(noise));
+    modbusService(port, 100UL * pass, TEST_GAP, TEST_ADDRESS);
+  }
+  port.inputIndex = 0U;
+  port.inputLength = 0U;
+  feed(port, request, 8U);
+  modbusService(port, 400UL, TEST_GAP, TEST_ADDRESS);
+  modbusService(port, 400UL + TEST_GAP, TEST_GAP, TEST_ADDRESS);
+  TEST_ASSERT_EQUAL_UINT16(7U, port.index);
+}
+
 void testCommsModbus(void)
 {
   SET_UNITY_FILENAME()
@@ -247,5 +407,12 @@ void testCommsModbus(void)
     RUN_TEST_P(test_reply_block_boundaries);
     RUN_TEST_P(test_reply_exceptions);
     RUN_TEST_P(test_no_reply);
+    RUN_TEST_P(test_service_replies_after_gap);
+    RUN_TEST_P(test_service_request_in_pieces);
+    RUN_TEST_P(test_service_merged_frames);
+    RUN_TEST_P(test_service_two_requests);
+    RUN_TEST_P(test_service_ignores);
+    RUN_TEST_P(test_service_clock_wraps);
+    RUN_TEST_P(test_service_long_traffic);
   }
 }
