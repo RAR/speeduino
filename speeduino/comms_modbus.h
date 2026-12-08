@@ -4,7 +4,7 @@
  * Selected with the secondary serial protocol @ref SECONDARY_SERIAL_PROTO_MODBUS.
  * Answers function codes 03 (read holding registers) and 04 (read input
  * registers) addressed to the slave address in the tune. Both read the same map:
- * - Registers 0 to 24: a fixed list of values in plain units. See @ref modbusRegister_t
+ * - Registers 0 to 31: a fixed list of values in plain units. See @ref modbusRegister_t
  * - Registers 1000 onwards: the TunerStudio live data block, 2 bytes per register
  *
  * There are no write functions.
@@ -44,6 +44,13 @@ enum modbusRegister_t : uint16_t
   MODBUS_REG_LOOPS,              /**< Main loops per second */
   MODBUS_REG_FREE_RAM,           /**< Bytes */
   MODBUS_REG_OUTPUTS,            /**< Programmable output states, 1 bit per rule */
+  MODBUS_REG_UPTIME_HIGH,        /**< Seconds since power on, high word. Wraps after 13.6 years */
+  MODBUS_REG_UPTIME_LOW,         /**< Seconds since power on, low word */
+  MODBUS_REG_RUN_TIME_HIGH,      /**< Seconds the engine has been running, high word. 0 when it is not running */
+  MODBUS_REG_RUN_TIME_LOW,       /**< Seconds the engine has been running, low word */
+  MODBUS_REG_FRAMES_HEARD,       /**< Frames heard on the bus, for any device. Wraps at 65535 */
+  MODBUS_REG_REPLIES_SENT,       /**< Replies sent, exceptions included. Wraps at 65535 */
+  MODBUS_REG_EXCEPTIONS_SENT,    /**< Exception replies sent. Wraps at 65535 */
   MODBUS_REG_TPS,                /**< 0.1% */
   MODBUS_REG_O2,                 /**< 0.1 AFR */
   MODBUS_REG_AFR_TARGET,         /**< 0.1 AFR */
@@ -65,7 +72,7 @@ void modbusPoll(void);
 /** @brief The baud rate selected in the tune */
 uint32_t modbusBaudRate(void);
 
-/** @brief The serial format (SERIAL_8N1, SERIAL_8E1 or SERIAL_8O1) selected in the tune */
+/** @brief The serial format (SERIAL_8N1, SERIAL_8E1, SERIAL_8O1 or SERIAL_8N2) selected in the tune */
 uint8_t modbusSerialFormat(void);
 
 #endif

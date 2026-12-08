@@ -108,17 +108,17 @@ static void test_read_register_fixed_block(void)
   currentStatus.oilPressure = 60U;
   currentStatus.vss = 300U;
   currentStatus.gear = 4U;
-  TEST_ASSERT_EQUAL_UINT16(750U, readRegister(16U));  // 0.1%
-  TEST_ASSERT_EQUAL_UINT16(147U, readRegister(17U));
-  TEST_ASSERT_EQUAL_UINT16(132U, readRegister(18U));
-  TEST_ASSERT_EQUAL_UINT16(85U, readRegister(19U));
-  TEST_ASSERT_EQUAL_UINT16(4321U, readRegister(20U));
-  TEST_ASSERT_EQUAL_UINT16(43U, readRegister(21U));
-  TEST_ASSERT_EQUAL_UINT16(60U, readRegister(22U));
-  TEST_ASSERT_EQUAL_UINT16(300U, readRegister(23U));
-  TEST_ASSERT_EQUAL_UINT16(4U, readRegister(24U));
+  TEST_ASSERT_EQUAL_UINT16(750U, readRegister(23U));  // 0.1%
+  TEST_ASSERT_EQUAL_UINT16(147U, readRegister(24U));
+  TEST_ASSERT_EQUAL_UINT16(132U, readRegister(25U));
+  TEST_ASSERT_EQUAL_UINT16(85U, readRegister(26U));
+  TEST_ASSERT_EQUAL_UINT16(4321U, readRegister(27U));
+  TEST_ASSERT_EQUAL_UINT16(43U, readRegister(28U));
+  TEST_ASSERT_EQUAL_UINT16(60U, readRegister(29U));
+  TEST_ASSERT_EQUAL_UINT16(300U, readRegister(30U));
+  TEST_ASSERT_EQUAL_UINT16(4U, readRegister(31U));
 
-  TEST_ASSERT_EQUAL_UINT16(25U, MODBUS_FIXED_REGISTERS);
+  TEST_ASSERT_EQUAL_UINT16(32U, MODBUS_FIXED_REGISTERS);
   TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_FIXED_REGISTERS, value));
   TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_RAW_BLOCK_START - 1U, value));
 }
@@ -320,7 +320,7 @@ static void test_format_from_code(void)
   TEST_ASSERT_EQUAL_UINT8(SERIAL_8N1, modbusFormatFromCode(0));
   TEST_ASSERT_EQUAL_UINT8(SERIAL_8E1, modbusFormatFromCode(1));
   TEST_ASSERT_EQUAL_UINT8(SERIAL_8O1, modbusFormatFromCode(2));
-  TEST_ASSERT_EQUAL_UINT8(SERIAL_8N1, modbusFormatFromCode(3));
+  TEST_ASSERT_EQUAL_UINT8(SERIAL_8N2, modbusFormatFromCode(3));
 }
 
 static void test_frame_gap(void)
@@ -329,7 +329,7 @@ static void test_frame_gap(void)
   TEST_ASSERT_EQUAL_UINT32(3645UL, modbusFrameGap(9600UL, 0));
   TEST_ASSERT_EQUAL_UINT32(4010UL, modbusFrameGap(9600UL, 1));
   TEST_ASSERT_EQUAL_UINT32(4010UL, modbusFrameGap(9600UL, 2));
-  TEST_ASSERT_EQUAL_UINT32(3645UL, modbusFrameGap(9600UL, 3)); // invalid parity acts as none
+  TEST_ASSERT_EQUAL_UINT32(4010UL, modbusFrameGap(9600UL, 3)); // No parity, 2 stop bits: still 11 bits
   TEST_ASSERT_EQUAL_UINT32(1822UL, modbusFrameGap(19200UL, 0));
   // Never less than 1750us
   TEST_ASSERT_EQUAL_UINT32(1750UL, modbusFrameGap(38400UL, 0));
@@ -542,6 +542,75 @@ static void test_no_can_requests_on_modbus_port(void)
 }
 #endif
 
+// Read registers through a request, as a master does, and return the first `quantity` values
+static void readThroughRequest(uint16_t start, uint8_t quantity, uint16_t *values)
+{
+  uint8_t request[8];
+  uint8_t reply[MODBUS_MAX_REPLY_SIZE] = { 0 };
+  makeRequest(request, TEST_ADDRESS, 3U, start, quantity);
+  TEST_ASSERT_EQUAL_UINT8(5U + (2U * quantity), modbusBuildReply(request, TEST_ADDRESS, reply));
+  for(uint8_t x = 0U; x < quantity; x++) { values[x] = word(reply[3U + (2U * x)], reply[4U + (2U * x)]); }
+}
+
+static void test_read_register_timers(void)
+{
+  uint16_t values[4];
+  seclx10 = 1234567UL * 10UL + 9UL;   // 0x0012D687 seconds, and 0.9 of the next
+  runSecsX10 = 70000UL * 10UL;        // 0x00011170 seconds
+  readThroughRequest(16U, 4U, values);
+  TEST_ASSERT_EQUAL_HEX16(0x0012, values[0]); // Seconds since power on, high word
+  TEST_ASSERT_EQUAL_HEX16(0xD687, values[1]);
+  TEST_ASSERT_EQUAL_HEX16(0x0001, values[2]); // Seconds the engine has been running, high word
+  TEST_ASSERT_EQUAL_HEX16(0x1170, values[3]);
+  runSecsX10 = 0UL;
+  readThroughRequest(18U, 2U, values);
+  TEST_ASSERT_EQUAL_HEX16(0x0000, values[0]);
+  TEST_ASSERT_EQUAL_HEX16(0x0000, values[1]);
+}
+
+static void test_service_counters(void)
+{
+  modbus_stream_t port;
+  uint8_t request[8];
+  uint16_t before[3];
+  uint16_t after[3];
+  uint32_t now = 0UL;
+  modbusInit();
+  readThroughRequest(20U, 3U, before); // Frames heard, replies sent, exceptions sent
+
+  // A request for another slave: heard, not answered
+  makeRequest(request, 1U, 3U, 7U, 59U);
+  feed(port, request, 8U);
+  modbusService(port, now, TEST_GAP, TEST_ADDRESS);
+  now += 5000UL;
+  modbusService(port, now, TEST_GAP, TEST_ADDRESS);
+  // A good request: heard and answered
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 1U);
+  feed(port, request, 8U);
+  now += 5000UL;
+  modbusService(port, now, TEST_GAP, TEST_ADDRESS);
+  now += 5000UL;
+  modbusService(port, now, TEST_GAP, TEST_ADDRESS);
+  // A request for a register that does not exist: heard, answered with an exception
+  makeRequest(request, TEST_ADDRESS, 3U, 500U, 1U);
+  feed(port, request, 8U);
+  now += 5000UL;
+  modbusService(port, now, TEST_GAP, TEST_ADDRESS);
+  now += 5000UL;
+  modbusService(port, now, TEST_GAP, TEST_ADDRESS);
+  // A short frame: heard, not answered
+  feed(port, request, 3U);
+  now += 5000UL;
+  modbusService(port, now, TEST_GAP, TEST_ADDRESS);
+  now += 5000UL;
+  modbusService(port, now, TEST_GAP, TEST_ADDRESS);
+
+  readThroughRequest(20U, 3U, after);
+  TEST_ASSERT_EQUAL_UINT16((uint16_t)(before[0] + 4U), after[0]);
+  TEST_ASSERT_EQUAL_UINT16((uint16_t)(before[1] + 2U), after[1]);
+  TEST_ASSERT_EQUAL_UINT16((uint16_t)(before[2] + 1U), after[2]);
+}
+
 void testCommsModbus(void)
 {
   SET_UNITY_FILENAME()
@@ -567,6 +636,8 @@ void testCommsModbus(void)
     RUN_TEST_P(test_service_ignores);
     RUN_TEST_P(test_service_clock_wraps);
     RUN_TEST_P(test_service_long_traffic);
+    RUN_TEST_P(test_read_register_timers);
+    RUN_TEST_P(test_service_counters);
 #if defined(NATIVE_BOARD)
     RUN_TEST_P(test_no_can_requests_on_modbus_port);
 #endif

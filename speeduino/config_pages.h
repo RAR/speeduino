@@ -599,7 +599,7 @@ struct config9 : public config_page_t {
 
   byte modbusAddress;     ///< Modbus RTU slave address on the secondary serial port. 1-247. 0 = never answer
   byte modbusBaud : 3;    ///< Modbus RTU baud rate. 0=9600, 1=19200, 2=38400, 3=57600, 4=115200
-  byte modbusParity : 2;  ///< Modbus RTU parity. 0=None, 1=Even, 2=Odd
+  byte modbusParity : 2;  ///< Modbus RTU parity. 0=None (1 stop bit), 1=Even, 2=Odd, 3=None (2 stop bits)
   byte unused10_111 : 3;
   byte egoMAPMax; //needs to be multiplied by 2 to get the proper value
   byte egoMAPMin; //needs to be multiplied by 2 to get the proper value

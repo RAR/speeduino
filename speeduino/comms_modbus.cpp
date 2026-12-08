@@ -6,6 +6,7 @@
 #include "comms_secondary.h"
 #include "logger.h"
 #include "unit_testing.h"
+#include "atomic.h"
 #include "scheduler_fuel_controller.h"
 #include "src/hal/board_definition.h"
 #include "src/controllers/progammableIO/programmableIOControl.h"
@@ -24,6 +25,7 @@ TESTABLE_INLINE_STATIC uint16_t modbusCrc16(const uint8_t *data, uint8_t length)
 TESTABLE_INLINE_STATIC uint32_t modbusBaudFromCode(uint8_t code);
 TESTABLE_INLINE_STATIC uint8_t modbusFormatFromCode(uint8_t code);
 TESTABLE_INLINE_STATIC uint32_t modbusFrameGap(uint32_t baud, uint8_t parityCode);
+static inline void modbusLatchTimers(void);
 static inline uint16_t modbusStatusBits(const statuses &current);
 static inline uint16_t modbusProtectionBits(const statuses &current);
 static inline uint16_t modbusReadFixedRegister(uint16_t address, const statuses &current);
@@ -37,6 +39,11 @@ static uint8_t  modbusWindow[MODBUS_REQUEST_SIZE]; /**< The last 8 bytes heard *
 static uint8_t  modbusByteCount = 0U;              /**< Bytes heard since the last frame gap. Stops counting at 255 */
 static uint32_t modbusLastByteTime = 0UL;          /**< micros() when bytes were last read */
 static uint32_t modbusFrameGapMicros = MODBUS_MIN_FRAME_GAP_US; /**< The silence that ends a frame */
+static uint32_t modbusUptimeSeconds = 0UL;         /**< Seconds since power on, latched at the start of a reply so both words agree */
+static uint32_t modbusRunSeconds = 0UL;            /**< Seconds the engine has been running, latched likewise */
+static uint16_t modbusFramesHeard = 0U;            /**< Frames heard on the bus */
+static uint16_t modbusRepliesSent = 0U;            /**< Replies sent, exceptions included */
+static uint16_t modbusExceptionsSent = 0U;         /**< Exception replies sent */
 
 /**
  * @brief The Modbus CRC-16 (polynomial 0xA001 reflected, initial value 0xFFFF)
@@ -78,7 +85,7 @@ TESTABLE_INLINE_STATIC uint32_t modbusBaudFromCode(uint8_t code)
   return baud;
 }
 
-/** @brief Convert the tune's parity selection to a serial format. Invalid selections give no parity */
+/** @brief Convert the tune's parity selection to a serial format */
 TESTABLE_INLINE_STATIC uint8_t modbusFormatFromCode(uint8_t code)
 {
   uint8_t format;
@@ -87,6 +94,7 @@ TESTABLE_INLINE_STATIC uint8_t modbusFormatFromCode(uint8_t code)
   {
     case 1U: format = (uint8_t)SERIAL_8E1; break;
     case 2U: format = (uint8_t)SERIAL_8O1; break;
+    case 3U: format = (uint8_t)SERIAL_8N2; break;
     default: format = (uint8_t)SERIAL_8N1; break;
   }
 
@@ -96,14 +104,14 @@ TESTABLE_INLINE_STATIC uint8_t modbusFormatFromCode(uint8_t code)
 /**
  * @brief The silence, in microseconds, that ends a frame: 3.5 character times, but at least 1750us
  * @param baud The baud rate
- * @param parityCode The tune's parity selection. A character is 11 bits with parity and 10 without
+ * @param parityCode The tune's parity selection. A character is 10 bits with no parity and 1 stop bit, otherwise 11
  */
 TESTABLE_INLINE_STATIC uint32_t modbusFrameGap(uint32_t baud, uint8_t parityCode)
 {
   uint32_t bitsPerCharacter = 10UL;
   uint32_t gap;
 
-  if((parityCode == 1U) || (parityCode == 2U)) { bitsPerCharacter = 11UL; }
+  if(parityCode != 0U) { bitsPerCharacter = 11UL; }
   gap = (3500000UL * bitsPerCharacter) / baud;
   if(gap < MODBUS_MIN_FRAME_GAP_US) { gap = MODBUS_MIN_FRAME_GAP_US; }
 
@@ -118,6 +126,25 @@ uint32_t modbusBaudRate(void)
 uint8_t modbusSerialFormat(void)
 {
   return modbusFormatFromCode(configPage9.modbusParity);
+}
+
+/**
+ * @brief Copy the 32-bit timers, so the 2 registers that carry each one come from the same reading
+ *
+ * The timers are changed in an interrupt, so the copy is made with interrupts off.
+ */
+static inline void modbusLatchTimers(void)
+{
+  uint32_t uptimeTenths;
+  uint32_t runTenths;
+
+  ATOMIC()
+  {
+    uptimeTenths = seclx10;
+    runTenths = runSecsX10;
+  }
+  modbusUptimeSeconds = uptimeTenths / 10UL;
+  modbusRunSeconds = runTenths / 10UL;
 }
 
 /** @brief Build the status register. See @ref MODBUS_REG_STATUS */
@@ -180,6 +207,13 @@ static inline uint16_t modbusReadFixedRegister(uint16_t address, const statuses 
     case MODBUS_REG_LOOPS:         value = current.loopsPerSecond; break;
     case MODBUS_REG_FREE_RAM:      value = freeRam(); break;
     case MODBUS_REG_OUTPUTS:       value = getProgrammableIOOutputStatus(); break;
+    case MODBUS_REG_UPTIME_HIGH:   value = (uint16_t)(modbusUptimeSeconds >> 16U); break;
+    case MODBUS_REG_UPTIME_LOW:    value = (uint16_t)(modbusUptimeSeconds & 0xFFFFUL); break;
+    case MODBUS_REG_RUN_TIME_HIGH: value = (uint16_t)(modbusRunSeconds >> 16U); break;
+    case MODBUS_REG_RUN_TIME_LOW:  value = (uint16_t)(modbusRunSeconds & 0xFFFFUL); break;
+    case MODBUS_REG_FRAMES_HEARD:  value = modbusFramesHeard; break;
+    case MODBUS_REG_REPLIES_SENT:  value = modbusRepliesSent; break;
+    case MODBUS_REG_EXCEPTIONS_SENT: value = modbusExceptionsSent; break;
     case MODBUS_REG_TPS:           value = (uint16_t)current.TPS * 5U; break; //TPS is stored in 0.5% steps
     case MODBUS_REG_O2:            value = current.O2; break;
     case MODBUS_REG_AFR_TARGET:    value = current.afrTarget; break;
@@ -280,6 +314,7 @@ TESTABLE_INLINE_STATIC uint8_t modbusBuildReply(const uint8_t *request, uint8_t 
       uint16_t value = 0U;
       bool isValid = true;
 
+      modbusLatchTimers();
       reply[0] = request[0];
       reply[1] = request[1];
       reply[2] = (uint8_t)(quantity * 2U);
@@ -334,10 +369,16 @@ TESTABLE_INLINE_STATIC void modbusService(Stream &port, uint32_t now, uint32_t f
   }
   else if((modbusByteCount > 0U) && ((now - modbusLastByteTime) >= frameGap))
   {
+    modbusFramesHeard++;
     if(modbusByteCount >= MODBUS_REQUEST_SIZE)
     {
       length = modbusBuildReply(modbusWindow, slaveAddress, reply);
-      if(length > 0U) { (void)port.write(reply, length); }
+      if(length > 0U)
+      {
+        (void)port.write(reply, length);
+        modbusRepliesSent++;
+        if((reply[1] & MODBUS_EXCEPTION_FLAG) != 0U) { modbusExceptionsSent++; }
+      }
     }
     modbusByteCount = 0U;
   }
