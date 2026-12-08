@@ -26,6 +26,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "comms.h"
 #include "comms_legacy.h"
 #include "comms_secondary.h"
+#include "comms_modbus.h"
 #include "maths.h"
 #include "corrections.h"
 #include "timers.h"
@@ -202,10 +203,12 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
       }
       
       //Check for any secondary comms requiring action. Note that AVR runs this at a fixed 30Hz. 
-      if ((configPage9.enable_secondarySerial == 1)  //secondary serial interface enabled
-      && (secondarySerial.available() > SERIAL_BUFFER_THRESHOLD))
+      if (configPage9.enable_secondarySerial == 1)  //secondary serial interface enabled
       {
-        secondserial_Command();
+        //Modbus frames end with a few milliseconds of silence, so the port must be serviced on every loop
+        if (configPage9.secondarySerialProtocol == SECONDARY_SERIAL_PROTO_MODBUS) { modbusPoll(); }
+        else if (secondarySerial.available() > SERIAL_BUFFER_THRESHOLD) { secondserial_Command(); }
+        else { /* Nothing to do */ }
       }
       #if defined (NATIVE_CAN_AVAILABLE)
         if (configPage9.enable_intcan == 1) // use internal can module
@@ -283,7 +286,7 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
 
       //AVR units process secondary serial requests at a fixed 30Hz
       #ifdef CORE_AVR
-      if( (configPage9.enable_secondarySerial == 1) && (secondarySerial.available() > 0) ) //secondary serial interface enabled
+      if( (configPage9.enable_secondarySerial == 1) && (configPage9.secondarySerialProtocol != SECONDARY_SERIAL_PROTO_MODBUS) && (secondarySerial.available() > 0) ) //secondary serial interface enabled
       {
         secondserial_Command();
       }

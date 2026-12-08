@@ -390,6 +390,40 @@ static void test_service_long_traffic(void)
   TEST_ASSERT_EQUAL_UINT16(7U, port.index);
 }
 
+#if defined(NATIVE_BOARD)
+class modbus_port_t : public SECONDARY_SERIAL_T
+{
+public:
+  uint16_t written = 0U;
+  int available(void) override { return 0; }
+  int peek(void) override { return -1; }
+  int read(void) override { return -1; }
+  void flush(void) override {}
+  size_t write(uint8_t) override { ++written; return 1; }
+};
+
+static void test_no_can_requests_on_modbus_port(void)
+{
+  modbus_port_t port;
+  SECONDARY_SERIAL_T *previousPort = pSecondarySerial;
+  const uint8_t previousProtocol = configPage9.secondarySerialProtocol;
+  pSecondarySerial = &port;
+
+  configPage9.secondarySerialProtocol = SECONDARY_SERIAL_PROTO_MODBUS;
+  sendCancommand(0U, 1U, 2U, 3U, 0x100U);
+  sendCancommand(1U, 1U, 2U, 3U, 0x100U);
+  sendCancommand(2U, 1U, 2U, 3U, 0x100U);
+  TEST_ASSERT_EQUAL_UINT16(0U, port.written);
+
+  configPage9.secondarySerialProtocol = SECONDARY_SERIAL_PROTO_CAN;
+  sendCancommand(2U, 1U, 2U, 3U, 0x100U);
+  TEST_ASSERT_EQUAL_UINT16(3U, port.written); // The 3 bytes that follow the 'R', which goes through print()
+
+  pSecondarySerial = previousPort;
+  configPage9.secondarySerialProtocol = previousProtocol;
+}
+#endif
+
 void testCommsModbus(void)
 {
   SET_UNITY_FILENAME()
@@ -414,5 +448,8 @@ void testCommsModbus(void)
     RUN_TEST_P(test_service_ignores);
     RUN_TEST_P(test_service_clock_wraps);
     RUN_TEST_P(test_service_long_traffic);
+#if defined(NATIVE_BOARD)
+    RUN_TEST_P(test_no_can_requests_on_modbus_port);
+#endif
   }
 }

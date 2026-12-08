@@ -166,6 +166,9 @@ void secondserial_Command(void)
 // this routine sends a request(either "0" for a "G" , "1" for a "L" , "2" for a "R" to the Can interface or "3" sends the request via the actual local canbus
 void sendCancommand(uint8_t cmdtype, uint16_t canaddress, uint8_t candata1, uint8_t candata2, uint16_t sourcecanAddress)
 {
+  //A Modbus bus must carry nothing but Modbus frames. Only the internal CAN interface (cmdtype 3) is usable in that mode
+  if((configPage9.secondarySerialProtocol == SECONDARY_SERIAL_PROTO_MODBUS) && (cmdtype != 3U)) { return; }
+
   switch (cmdtype)
   {
     case 0:

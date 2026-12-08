@@ -8,6 +8,7 @@
 #include "timers.h"
 #include "comms.h"
 #include "comms_secondary.h"
+#include "comms_modbus.h"
 #include "comms_CAN.h"
 #include "scheduler_fuel_controller.h"
 #include "src/controllers/vvt/vvtController.h"
@@ -164,7 +165,15 @@ void initialiseAll(void)
     #endif
 
     //Must come after setPinMapping() as secondary serial can be changed on a per board basis
-    if (configPage9.enable_secondarySerial == 1) { secondarySerial.begin(115200); }
+    if (configPage9.enable_secondarySerial == 1)
+    {
+      if (configPage9.secondarySerialProtocol == SECONDARY_SERIAL_PROTO_MODBUS)
+      {
+        secondarySerial.begin(modbusBaudRate(), modbusSerialFormat());
+        modbusInit();
+      }
+      else { secondarySerial.begin(115200); }
+    }
 
     //Perform all initialisations
     initialiseIgnitionSchedules(currentStatus, configPage2, configPage4, configPage10, configPage13, pinNumbers);
