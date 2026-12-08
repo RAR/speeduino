@@ -61,6 +61,20 @@ static void test_read_register_readable_block(void)
   TEST_ASSERT_EQUAL_HEX16(0xFFFB, value); // -5 as two's complement
   TEST_ASSERT_TRUE(modbusReadRegister(8U, value));
   TEST_ASSERT_EQUAL_UINT16(138U, value);
+  // These register numbers are an interface to other devices. If a change to the
+  // readable log order moves one of them, this test must fail rather than be updated quietly
+  currentStatus.MAP = 97U;
+  currentStatus.IAT = 31;
+  currentStatus.advance = -3;
+  currentStatus.syncLossCounter = 4U;
+  TEST_ASSERT_TRUE(modbusReadRegister(4U, value));
+  TEST_ASSERT_EQUAL_UINT16(97U, value);
+  TEST_ASSERT_TRUE(modbusReadRegister(5U, value));
+  TEST_ASSERT_EQUAL_UINT16(31U, value);
+  TEST_ASSERT_TRUE(modbusReadRegister(20U, value));
+  TEST_ASSERT_EQUAL_HEX16(0xFFFD, value);
+  TEST_ASSERT_TRUE(modbusReadRegister(3U, value));
+  TEST_ASSERT_EQUAL_UINT16(4U, value);
   TEST_ASSERT_TRUE(modbusReadRegister(MODBUS_READABLE_REGISTERS - 1U, value));
   TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_READABLE_REGISTERS, value));
   TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_RAW_BLOCK_START - 1U, value));
