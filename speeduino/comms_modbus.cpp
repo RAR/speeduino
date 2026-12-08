@@ -6,10 +6,9 @@
 #include "comms_secondary.h"
 #include "logger.h"
 #include "unit_testing.h"
-#if defined(SD_LOGGING)
-#include "SD_logger.h"
-static_assert(MODBUS_READABLE_REGISTERS == SD_LOG_NUM_FIELDS, "The readable Modbus block must cover every readable log field");
-#endif
+#include "scheduler_fuel_controller.h"
+#include "src/hal/board_definition.h"
+#include "src/controllers/progammableIO/programmableIOControl.h"
 
 static constexpr uint32_t MODBUS_MIN_FRAME_GAP_US = 1750UL; /**< The frame gap used at higher baud rates, from the Modbus serial line specification */
 static constexpr uint8_t  MODBUS_FUNCTION_READ_HOLDING   = 3U;
@@ -25,6 +24,9 @@ TESTABLE_INLINE_STATIC uint16_t modbusCrc16(const uint8_t *data, uint8_t length)
 TESTABLE_INLINE_STATIC uint32_t modbusBaudFromCode(uint8_t code);
 TESTABLE_INLINE_STATIC uint8_t modbusFormatFromCode(uint8_t code);
 TESTABLE_INLINE_STATIC uint32_t modbusFrameGap(uint32_t baud, uint8_t parityCode);
+static inline uint16_t modbusStatusBits(const statuses &current);
+static inline uint16_t modbusProtectionBits(const statuses &current);
+static inline uint16_t modbusReadFixedRegister(uint16_t address, const statuses &current);
 TESTABLE_INLINE_STATIC bool modbusReadRegister(uint16_t address, uint16_t &value);
 TESTABLE_INLINE_STATIC uint8_t modbusBuildReply(const uint8_t *request, uint8_t slaveAddress, uint8_t *reply);
 static inline uint8_t modbusAppendCrc(uint8_t *frame, uint8_t length);
@@ -118,6 +120,81 @@ uint8_t modbusSerialFormat(void)
   return modbusFormatFromCode(configPage9.modbusParity);
 }
 
+/** @brief Build the status register. See @ref MODBUS_REG_STATUS */
+static inline uint16_t modbusStatusBits(const statuses &current)
+{
+  uint16_t bits = 0U;
+  const SyncStatus syncStatus = current.decoder.getStatus().syncStatus;
+
+  if(current.rotationStatus == EngineRotationStatus::Running)  { bits |= 0x0001U; }
+  if(current.rotationStatus == EngineRotationStatus::Cranking) { bits |= 0x0002U; }
+  if(syncStatus == SyncStatus::Full)                           { bits |= 0x0004U; }
+  if(syncStatus == SyncStatus::Partial)                        { bits |= 0x0008U; }
+  if(current.engineProtect.isActive() == true)                 { bits |= 0x0010U; }
+  if(current.softLimitActive == true)                          { bits |= 0x0020U; }
+  if(current.secondSparkTableActive == true)                   { bits |= 0x0040U; }
+  if(current.isTestModeActive == true)                         { bits |= 0x0080U; }
+
+  return bits;
+}
+
+/** @brief Build the engine protection register. See @ref MODBUS_REG_PROTECTION */
+static inline uint16_t modbusProtectionBits(const statuses &current)
+{
+  uint16_t bits = 0U;
+
+  if(current.engineProtect.rpm == true)      { bits |= 0x0001U; }
+  if(current.engineProtect.boostCut == true) { bits |= 0x0002U; }
+  if(current.engineProtect.oil == true)      { bits |= 0x0004U; }
+  if(current.engineProtect.afr == true)      { bits |= 0x0008U; }
+  if(current.engineProtect.coolant == true)  { bits |= 0x0010U; }
+  if(current.ioError == true)                { bits |= 0x0020U; }
+
+  return bits;
+}
+
+/**
+ * @brief Read 1 register of the fixed list
+ * @param address The register address. Must be less than MODBUS_FIXED_REGISTERS
+ * @param current The current status
+ */
+static inline uint16_t modbusReadFixedRegister(uint16_t address, const statuses &current)
+{
+  uint16_t value;
+
+  switch(address)
+  {
+    case MODBUS_REG_MAP_VERSION:   value = MODBUS_MAP_VERSION; break;
+    case MODBUS_REG_STATUS:        value = modbusStatusBits(current); break;
+    case MODBUS_REG_PROTECTION:    value = modbusProtectionBits(current); break;
+    case MODBUS_REG_RPM:           value = current.RPM; break;
+    case MODBUS_REG_MAP:           value = current.MAP; break;
+    case MODBUS_REG_BARO:          value = current.baro; break;
+    case MODBUS_REG_COOLANT:       value = (uint16_t)current.coolant; break;
+    case MODBUS_REG_IAT:           value = (uint16_t)current.IAT; break;
+    case MODBUS_REG_BATTERY:       value = current.battery10; break;
+    case MODBUS_REG_ADVANCE:       value = (uint16_t)(int16_t)current.advance; break;
+    case MODBUS_REG_DWELL:         value = current.dwell; break;
+    case MODBUS_REG_SYNC_LOSS:     value = current.syncLossCounter; break;
+    case MODBUS_REG_SECONDS:       value = current.secl; break;
+    case MODBUS_REG_LOOPS:         value = current.loopsPerSecond; break;
+    case MODBUS_REG_FREE_RAM:      value = freeRam(); break;
+    case MODBUS_REG_OUTPUTS:       value = getProgrammableIOOutputStatus(); break;
+    case MODBUS_REG_TPS:           value = (uint16_t)current.TPS * 5U; break; //TPS is stored in 0.5% steps
+    case MODBUS_REG_O2:            value = current.O2; break;
+    case MODBUS_REG_AFR_TARGET:    value = current.afrTarget; break;
+    case MODBUS_REG_VE:            value = current.VE; break;
+    case MODBUS_REG_PULSE_WIDTH:   value = fuelSchedule1.pw; break;
+    case MODBUS_REG_FUEL_PRESSURE: value = current.fuelPressure; break;
+    case MODBUS_REG_OIL_PRESSURE:  value = current.oilPressure; break;
+    case MODBUS_REG_VSS:           value = current.vss; break;
+    case MODBUS_REG_GEAR:          value = current.gear; break;
+    default:                       value = 0U; break;
+  }
+
+  return value;
+}
+
 /**
  * @brief Read 1 register of the map
  * @param address The register address, zero based as sent on the line
@@ -129,9 +206,9 @@ TESTABLE_INLINE_STATIC bool modbusReadRegister(uint16_t address, uint16_t &value
   bool isValid = false;
   uint16_t firstByte;
 
-  if(address < MODBUS_READABLE_REGISTERS)
+  if(address < (uint16_t)MODBUS_FIXED_REGISTERS)
   {
-    value = (uint16_t)getReadableLogEntry(address);
+    value = modbusReadFixedRegister(address, currentStatus);
     isValid = true;
   }
   else if((address >= MODBUS_RAW_BLOCK_START) && ((address - MODBUS_RAW_BLOCK_START) < MODBUS_RAW_REGISTERS))

@@ -3,6 +3,10 @@
 #include "comms_secondary.h"
 #include "comms_modbus.h"
 #include "logger.h"
+#include "decoder_builder.h"
+#include "scheduler_fuel_controller.h"
+#include "src/controllers/progammableIO/programmableIOControl.h"
+#include "src/hal/board_definition.h"
 #include "test_stream.h"
 
 extern uint16_t modbusCrc16(const uint8_t *data, uint8_t length);
@@ -49,35 +53,135 @@ static void assertException(uint8_t function, uint16_t start, uint16_t quantity,
   assertCrcValid(reply, 5U);
 }
 
-static void test_read_register_readable_block(void)
+static decoder_status_t modbusTestDecoderStatus;
+static decoder_status_t getModbusTestDecoderStatus(void) noexcept
+{
+  return modbusTestDecoderStatus;
+}
+
+static uint16_t readRegister(uint16_t address)
+{
+  uint16_t value = 0xA5A5U;
+  TEST_ASSERT_TRUE(modbusReadRegister(address, value));
+  return value;
+}
+
+// The register numbers and scalings below are an interface to other devices.
+// A change that makes this test fail needs a new MODBUS_MAP_VERSION, not an edited test
+static void test_read_register_fixed_block(void)
 {
   uint16_t value = 0U;
+
+  TEST_ASSERT_EQUAL_UINT16(1U, readRegister(0U)); // Map version
+
   currentStatus.RPM = 1800U;
-  currentStatus.coolant = -5;
-  currentStatus.battery10 = 138U;
-  TEST_ASSERT_TRUE(modbusReadRegister(13U, value));
-  TEST_ASSERT_EQUAL_UINT16(1800U, value);
-  TEST_ASSERT_TRUE(modbusReadRegister(6U, value));
-  TEST_ASSERT_EQUAL_HEX16(0xFFFB, value); // -5 as two's complement
-  TEST_ASSERT_TRUE(modbusReadRegister(8U, value));
-  TEST_ASSERT_EQUAL_UINT16(138U, value);
-  // These register numbers are an interface to other devices. If a change to the
-  // readable log order moves one of them, this test must fail rather than be updated quietly
   currentStatus.MAP = 97U;
+  currentStatus.baro = 101U;
+  currentStatus.coolant = -5;
   currentStatus.IAT = 31;
+  currentStatus.battery10 = 138U;
   currentStatus.advance = -3;
+  currentStatus.dwell = 3200U;
   currentStatus.syncLossCounter = 4U;
-  TEST_ASSERT_TRUE(modbusReadRegister(4U, value));
-  TEST_ASSERT_EQUAL_UINT16(97U, value);
-  TEST_ASSERT_TRUE(modbusReadRegister(5U, value));
-  TEST_ASSERT_EQUAL_UINT16(31U, value);
-  TEST_ASSERT_TRUE(modbusReadRegister(20U, value));
-  TEST_ASSERT_EQUAL_HEX16(0xFFFD, value);
-  TEST_ASSERT_TRUE(modbusReadRegister(3U, value));
-  TEST_ASSERT_EQUAL_UINT16(4U, value);
-  TEST_ASSERT_TRUE(modbusReadRegister(MODBUS_READABLE_REGISTERS - 1U, value));
-  TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_READABLE_REGISTERS, value));
+  currentStatus.secl = 200U;
+  currentStatus.loopsPerSecond = 1500U;
+  TEST_ASSERT_EQUAL_UINT16(1800U, readRegister(3U));
+  TEST_ASSERT_EQUAL_UINT16(97U, readRegister(4U));
+  TEST_ASSERT_EQUAL_UINT16(101U, readRegister(5U));
+  TEST_ASSERT_EQUAL_HEX16(0xFFFB, readRegister(6U));  // -5 as two's complement
+  TEST_ASSERT_EQUAL_UINT16(31U, readRegister(7U));
+  TEST_ASSERT_EQUAL_UINT16(138U, readRegister(8U));   // 0.1V
+  TEST_ASSERT_EQUAL_HEX16(0xFFFD, readRegister(9U));  // -3 degrees
+  TEST_ASSERT_EQUAL_UINT16(3200U, readRegister(10U)); // Microseconds
+  TEST_ASSERT_EQUAL_UINT16(4U, readRegister(11U));
+  TEST_ASSERT_EQUAL_UINT16(200U, readRegister(12U));
+  TEST_ASSERT_EQUAL_UINT16(1500U, readRegister(13U));
+  TEST_ASSERT_UINT16_WITHIN(64U, freeRam(), readRegister(14U)); // The stack depth differs a little between the 2 calls
+  TEST_ASSERT_EQUAL_UINT16(getProgrammableIOOutputStatus(), readRegister(15U));
+
+  currentStatus.TPS = 150U; // Stored in 0.5% steps
+  currentStatus.O2 = 147U;
+  currentStatus.afrTarget = 132U;
+  currentStatus.VE = 85U;
+  fuelSchedule1.pw = 4321U;
+  currentStatus.fuelPressure = 43U;
+  currentStatus.oilPressure = 60U;
+  currentStatus.vss = 300U;
+  currentStatus.gear = 4U;
+  TEST_ASSERT_EQUAL_UINT16(750U, readRegister(16U));  // 0.1%
+  TEST_ASSERT_EQUAL_UINT16(147U, readRegister(17U));
+  TEST_ASSERT_EQUAL_UINT16(132U, readRegister(18U));
+  TEST_ASSERT_EQUAL_UINT16(85U, readRegister(19U));
+  TEST_ASSERT_EQUAL_UINT16(4321U, readRegister(20U));
+  TEST_ASSERT_EQUAL_UINT16(43U, readRegister(21U));
+  TEST_ASSERT_EQUAL_UINT16(60U, readRegister(22U));
+  TEST_ASSERT_EQUAL_UINT16(300U, readRegister(23U));
+  TEST_ASSERT_EQUAL_UINT16(4U, readRegister(24U));
+
+  TEST_ASSERT_EQUAL_UINT16(25U, MODBUS_FIXED_REGISTERS);
+  TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_FIXED_REGISTERS, value));
   TEST_ASSERT_FALSE(modbusReadRegister(MODBUS_RAW_BLOCK_START - 1U, value));
+}
+
+static void test_read_register_status_bits(void)
+{
+  const decoder_t previousDecoder = currentStatus.decoder;
+  currentStatus.decoder = decoder_builder_t().setGetStatus(getModbusTestDecoderStatus).build();
+
+  modbusTestDecoderStatus.syncStatus = SyncStatus::None;
+  currentStatus.rotationStatus = EngineRotationStatus::Stopped;
+  currentStatus.engineProtect.reset();
+  currentStatus.softLimitActive = false;
+  currentStatus.secondSparkTableActive = false;
+  currentStatus.isTestModeActive = false;
+  currentStatus.ioError = false;
+  TEST_ASSERT_EQUAL_HEX16(0x0000, readRegister(1U));
+  TEST_ASSERT_EQUAL_HEX16(0x0000, readRegister(2U));
+
+  currentStatus.rotationStatus = EngineRotationStatus::Running;
+  TEST_ASSERT_EQUAL_HEX16(0x0001, readRegister(1U));
+  currentStatus.rotationStatus = EngineRotationStatus::Cranking;
+  TEST_ASSERT_EQUAL_HEX16(0x0002, readRegister(1U));
+  currentStatus.rotationStatus = EngineRotationStatus::Stopped;
+  modbusTestDecoderStatus.syncStatus = SyncStatus::Full;
+  TEST_ASSERT_EQUAL_HEX16(0x0004, readRegister(1U));
+  modbusTestDecoderStatus.syncStatus = SyncStatus::Partial;
+  TEST_ASSERT_EQUAL_HEX16(0x0008, readRegister(1U));
+  modbusTestDecoderStatus.syncStatus = SyncStatus::None;
+  currentStatus.softLimitActive = true;
+  TEST_ASSERT_EQUAL_HEX16(0x0020, readRegister(1U));
+  currentStatus.softLimitActive = false;
+  currentStatus.secondSparkTableActive = true;
+  TEST_ASSERT_EQUAL_HEX16(0x0040, readRegister(1U));
+  currentStatus.secondSparkTableActive = false;
+  currentStatus.isTestModeActive = true;
+  TEST_ASSERT_EQUAL_HEX16(0x0080, readRegister(1U));
+  currentStatus.isTestModeActive = false;
+
+  // Each protection sets its own bit, and the "any protection" status bit
+  currentStatus.engineProtect.rpm = true;
+  TEST_ASSERT_EQUAL_HEX16(0x0001, readRegister(2U));
+  TEST_ASSERT_EQUAL_HEX16(0x0010, readRegister(1U));
+  currentStatus.engineProtect.reset();
+  currentStatus.engineProtect.boostCut = true;
+  TEST_ASSERT_EQUAL_HEX16(0x0002, readRegister(2U));
+  currentStatus.engineProtect.reset();
+  currentStatus.engineProtect.oil = true;
+  TEST_ASSERT_EQUAL_HEX16(0x0004, readRegister(2U));
+  currentStatus.engineProtect.reset();
+  currentStatus.engineProtect.afr = true;
+  TEST_ASSERT_EQUAL_HEX16(0x0008, readRegister(2U));
+  currentStatus.engineProtect.reset();
+  currentStatus.engineProtect.coolant = true;
+  TEST_ASSERT_EQUAL_HEX16(0x0010, readRegister(2U));
+  TEST_ASSERT_EQUAL_HEX16(0x0010, readRegister(1U));
+  currentStatus.engineProtect.reset();
+  currentStatus.ioError = true;
+  TEST_ASSERT_EQUAL_HEX16(0x0020, readRegister(2U));
+  TEST_ASSERT_EQUAL_HEX16(0x0000, readRegister(1U)); // An I/O error is not a protection cut
+  currentStatus.ioError = false;
+
+  currentStatus.decoder = previousDecoder;
 }
 
 static void test_read_register_raw_block(void)
@@ -104,8 +208,8 @@ static void test_reply_read_holding(void)
   uint8_t request[8];
   uint8_t reply[MODBUS_MAX_REPLY_SIZE] = { 0 };
   currentStatus.RPM = 1800U;
-  currentStatus.AEamount = 0U;
-  makeRequest(request, TEST_ADDRESS, 3U, 13U, 2U);
+  currentStatus.MAP = 0U;
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 2U);
   TEST_ASSERT_EQUAL_UINT8(9U, modbusBuildReply(request, TEST_ADDRESS, reply));
   TEST_ASSERT_EQUAL_HEX8(TEST_ADDRESS, reply[0]);
   TEST_ASSERT_EQUAL_HEX8(3U, reply[1]);
@@ -123,9 +227,9 @@ static void test_reply_read_input_matches_holding(void)
   uint8_t holding[MODBUS_MAX_REPLY_SIZE] = { 0 };
   uint8_t input[MODBUS_MAX_REPLY_SIZE] = { 0 };
   currentStatus.RPM = 1234U;
-  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 1U);
   TEST_ASSERT_EQUAL_UINT8(7U, modbusBuildReply(request, TEST_ADDRESS, holding));
-  makeRequest(request, TEST_ADDRESS, 4U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 4U, 3U, 1U);
   TEST_ASSERT_EQUAL_UINT8(7U, modbusBuildReply(request, TEST_ADDRESS, input));
   TEST_ASSERT_EQUAL_HEX8(4U, input[1]);
   TEST_ASSERT_EQUAL_HEX8_ARRAY(&holding[2], &input[2], 3U); // Byte count and the register
@@ -147,14 +251,14 @@ static void test_reply_block_boundaries(void)
   uint8_t request[8];
   uint8_t reply[MODBUS_MAX_REPLY_SIZE] = { 0 };
   // The last register of each block reads
-  makeRequest(request, TEST_ADDRESS, 3U, MODBUS_READABLE_REGISTERS - 1U, 1U);
+  makeRequest(request, TEST_ADDRESS, 3U, MODBUS_FIXED_REGISTERS - 1U, 1U);
   TEST_ASSERT_EQUAL_UINT8(7U, modbusBuildReply(request, TEST_ADDRESS, reply));
   makeRequest(request, TEST_ADDRESS, 3U, MODBUS_RAW_BLOCK_START + RAW_REGISTERS - 1U, 1U);
   TEST_ASSERT_EQUAL_UINT8(7U, modbusBuildReply(request, TEST_ADDRESS, reply));
   // A range that runs off the end of a block does not
-  assertException(3U, MODBUS_READABLE_REGISTERS - 1U, 2U, 2U);
+  assertException(3U, MODBUS_FIXED_REGISTERS - 1U, 2U, 2U);
   assertException(3U, MODBUS_RAW_BLOCK_START + RAW_REGISTERS - 1U, 2U, 2U);
-  assertException(3U, MODBUS_READABLE_REGISTERS, 1U, 2U);
+  assertException(3U, MODBUS_FIXED_REGISTERS, 1U, 2U);
   assertException(4U, MODBUS_RAW_BLOCK_START - 1U, 1U, 2U);
   assertException(3U, 0xFFFFU, 2U, 2U); // start + quantity wraps past 65535
 }
@@ -175,18 +279,18 @@ static void test_no_reply(void)
   uint8_t request[8];
   uint8_t reply[MODBUS_MAX_REPLY_SIZE] = { 0 };
   // Another slave's address
-  makeRequest(request, 1U, 3U, 13U, 1U);
+  makeRequest(request, 1U, 3U, 3U, 1U);
   TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, TEST_ADDRESS, reply));
   // Broadcast
-  makeRequest(request, 0U, 3U, 13U, 1U);
+  makeRequest(request, 0U, 3U, 3U, 1U);
   TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, TEST_ADDRESS, reply));
   // No address set in the tune, even for a request to address 0
   TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, 0U, reply));
   // An address above the Modbus range in the tune
-  makeRequest(request, 248U, 3U, 13U, 1U);
+  makeRequest(request, 248U, 3U, 3U, 1U);
   TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, 248U, reply));
   // A bad CRC
-  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 1U);
   request[7] ^= 0x01U;
   TEST_ASSERT_EQUAL_UINT8(0U, modbusBuildReply(request, TEST_ADDRESS, reply));
 }
@@ -261,7 +365,7 @@ static void test_service_replies_after_gap(void)
   uint8_t request[8];
   currentStatus.RPM = 1800U;
   modbusInit();
-  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 1U);
   feed(port, request, 8U);
   modbusService(port, 1000UL, TEST_GAP, TEST_ADDRESS);                 // Reads the bytes
   TEST_ASSERT_EQUAL_UINT16(0U, port.index);
@@ -284,7 +388,7 @@ static void test_service_request_in_pieces(void)
   uint8_t request[8];
   uint32_t now = 500UL;
   modbusInit();
-  makeRequest(request, TEST_ADDRESS, 4U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 4U, 3U, 1U);
   for(uint8_t x = 0U; x < 8U; x++)
   {
     feed(port, &request[x], 1U);
@@ -320,7 +424,7 @@ static void test_service_two_requests(void)
   modbus_stream_t port;
   uint8_t request[8];
   modbusInit();
-  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 1U);
   feed(port, request, 8U);
   modbusService(port, 0UL, TEST_GAP, TEST_ADDRESS);
   modbusService(port, 5000UL, TEST_GAP, TEST_ADDRESS);
@@ -337,7 +441,7 @@ static void test_service_ignores(void)
   uint8_t request[8];
   modbusInit();
   // 7 bytes: too short, even though a later full request must still work
-  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 1U);
   feed(port, request, 7U);
   modbusService(port, 0UL, TEST_GAP, TEST_ADDRESS);
   modbusService(port, 5000UL, TEST_GAP, TEST_ADDRESS);
@@ -349,7 +453,7 @@ static void test_service_ignores(void)
   modbusService(port, 15000UL, TEST_GAP, TEST_ADDRESS);
   TEST_ASSERT_EQUAL_UINT16(0U, port.index);
   // The short frame's bytes must not be joined to the next frame
-  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 1U);
   feed(port, &request[7], 1U);
   modbusService(port, 20000UL, TEST_GAP, TEST_ADDRESS);
   modbusService(port, 25000UL, TEST_GAP, TEST_ADDRESS);
@@ -371,7 +475,7 @@ static void test_service_clock_wraps(void)
   modbus_stream_t port;
   uint8_t request[8];
   modbusInit();
-  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 1U);
   feed(port, request, 8U);
   modbusService(port, 0xFFFFFF00UL, TEST_GAP, TEST_ADDRESS);
   modbusService(port, 0xFFFFFF00UL + 1000UL, TEST_GAP, TEST_ADDRESS); // Wrapped, but only 1000us later
@@ -388,7 +492,7 @@ static void test_service_long_traffic(void)
   uint8_t request[8];
   modbusInit();
   for(uint8_t x = 0U; x < sizeof(noise); x++) { noise[x] = 0x55U; }
-  makeRequest(request, TEST_ADDRESS, 3U, 13U, 1U);
+  makeRequest(request, TEST_ADDRESS, 3U, 3U, 1U);
   for(uint8_t pass = 0U; pass < 3U; pass++)
   {
     port.inputIndex = 0U;
@@ -447,7 +551,8 @@ void testCommsModbus(void)
     RUN_TEST_P(test_format_from_code);
     RUN_TEST_P(test_frame_gap);
     RUN_TEST_P(test_settings_from_tune);
-    RUN_TEST_P(test_read_register_readable_block);
+    RUN_TEST_P(test_read_register_fixed_block);
+    RUN_TEST_P(test_read_register_status_bits);
     RUN_TEST_P(test_read_register_raw_block);
     RUN_TEST_P(test_reply_read_holding);
     RUN_TEST_P(test_reply_read_input_matches_holding);
